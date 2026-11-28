@@ -1,0 +1,123 @@
+name: Build APK dari ZIP
+
+# Cara pakai: cukup upload (commit) file .zip kode bot ke root repo ini.
+# Workflow otomatis mengekstrak zip, membangun APK, lalu membuat GitHub Release.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '*.zip'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: build_src
+    steps:
+      - uses: actions/checkout@v4
+
+      # 0. Ekstrak zip -> folder build_src
+      - name: Ekstrak ZIP
+        working-directory: .
+        run: |
+          set -e
+          ZIP=$(ls -t *.zip 2>/dev/null | head -1)
+          [ -n "$ZIP" ] || { echo "Tidak ada file .zip di root repo"; exit 1; }
+          echo "Memakai: $ZIP"
+          rm -rf tmp_extract build_src
+          mkdir tmp_extract
+          unzip -q "$ZIP" -d tmp_extract
+          # Cari folder yang berisi package.json (zip boleh punya folder induk atau tidak)
+          PJ=$(find tmp_extract -maxdepth 3 -name package.json -not -path '*/node_modules/*' | head -1)
+          [ -n "$PJ" ] || { echo "package.json tidak ditemukan di dalam zip"; exit 1; }
+          mv "$(dirname "$PJ")" build_src
+          ls build_src
+
+      # 1. Bundle bot WhatsApp
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install
+      - run: npm run build
+      - name: Masukkan bot ke dalam APK
+        run: cp dist/bot.js app/src/main/assets/bot.js
+
+      # 2. Node.js untuk Android (nodejs-mobile)
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Siapkan Node.js untuk Android (nodejs-mobile)
+        run: |
+          set -e
+          SDKM=$(command -v sdkmanager || ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -1)
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;26.1.10909125" "cmake;3.22.1"
+          curl -fL -o node.zip https://github.com/nodejs-mobile/nodejs-mobile/releases/download/v18.20.4/nodejs-mobile-v18.20.4-android.zip
+          unzip -q node.zip -d tmpnode
+          SO=$(find tmpnode -path '*arm64-v8a/libnode.so' | head -1)
+          BIN=$(dirname "$(dirname "$SO")")
+          INC=$(dirname "$(find tmpnode -name node.h | head -1)")
+          mkdir -p app/libnode/bin app/libnode/include
+          cp -r "$BIN"/. app/libnode/bin/
+          cp -r "$INC"/. app/libnode/include/
+
+      # 3. Keystore: dari secret kalau ada, kalau tidak pakai keystore/wabotroma.jks di dalam zip.
+      #    Keystore HARUS sama tiap build supaya APK baru bisa menimpa yang lama.
+      - name: Siapkan keystore penandatangan
+        id: ks
+        env:
+          KS_B64: ${{ secrets.WABOTROMA_KEYSTORE_BASE64 }}
+        run: |
+          set -e
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/wabotroma.jks"
+            echo "path=$RUNNER_TEMP/wabotroma.jks" >> "$GITHUB_OUTPUT"
+            echo "source=secret" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ ! -f keystore/wabotroma.jks ]; then
+            echo "::warning::keystore tidak ada di zip, membuat baru. APK tidak bisa menimpa versi lama yang tanda tangannya beda."
+            mkdir -p keystore
+            keytool -genkeypair -keystore keystore/wabotroma.jks -storetype PKCS12 \
+              -storepass wabotroma-repo-key -keypass wabotroma-repo-key \
+              -alias wabotroma -keyalg RSA -keysize 2048 -validity 36500 \
+              -dname "CN=Bot Roma, O=byhasstudio"
+          fi
+          echo "path=$GITHUB_WORKSPACE/build_src/keystore/wabotroma.jks" >> "$GITHUB_OUTPUT"
+          echo "source=repo" >> "$GITHUB_OUTPUT"
+
+      # 4. Build APK
+      - name: Build APK
+        env:
+          WABOTROMA_KEYSTORE: ${{ steps.ks.outputs.path }}
+          WABOTROMA_KEYSTORE_PASSWORD: ${{ steps.ks.outputs.source == 'secret' && secrets.WABOTROMA_KEYSTORE_PASSWORD || 'wabotroma-repo-key' }}
+          WABOTROMA_KEY_ALIAS: ${{ steps.ks.outputs.source == 'secret' && secrets.WABOTROMA_KEY_ALIAS || 'wabotroma' }}
+          WABOTROMA_KEY_PASSWORD: ${{ steps.ks.outputs.source == 'secret' && secrets.WABOTROMA_KEY_PASSWORD || 'wabotroma-repo-key' }}
+        run: gradle assembleDebug -PbuildNumber=${{ github.run_number }} --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BotRoma-debug
+          path: build_src/app/build/outputs/apk/debug/app-debug.apk
+
+      # 5. GitHub Release (dibaca UpdateChecker di aplikasi)
+      - name: Buat GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Bot Roma build-${{ github.run_number }}
+          files: build_src/app/build/outputs/apk/debug/app-debug.apk
+          make_latest: true
