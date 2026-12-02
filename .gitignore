@@ -1,0 +1,10 @@
+node_modules/
+dist/
+session/
+*.log
+app/src/main/assets/bot.js
+app/libnode/
+app/build/
+build/
+.gradle/
+local.properties
