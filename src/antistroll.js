@@ -7,9 +7,10 @@
 //   3. pengirim diberi peringatan 1/4 ... 4/4, dan pelanggaran ke-5 (lebih dari 4) = dikeluarkan dari grup.
 //
 // Perintah (owner / bot):
-//   .antistroll on | off        nyalakan / matikan (berlaku untuk SEMUA grup tempat bot jadi admin)
+//   .antistroll on | off        nyalakan / matikan (hanya untuk grup tempat perintah diketik; bawaan MATI di semua grup)
 //   .antistroll status          lihat status, batas, dan hitungan
-//   .antistroll batas <dB>      ubah batas kekerasan (-30 sampai -1, bawaan -9; makin besar makin longgar)
+//   .antistroll list            daftar nama grup yang Anti-Stroll-nya aktif
+//   .antistroll batas <dB>      ubah batas kekerasan (-30 sampai -1, bawaan -6; makin besar makin longgar)
 //   .antistroll cek             balas sebuah stiker bersuara untuk melihat hasil ukurnya (untuk mencari batas yang pas)
 //   .antistroll reset @orang    hapus peringatan antistroll seseorang (atau balas pesannya)
 //
@@ -24,26 +25,46 @@ const sec = require('./security');
 const KEY = 'antistroll';
 const WARN_KEY = 'antistrollWarns';
 const MAX_WARN = 4; // peringatan 1..4; pelanggaran ke-5 (lebih dari 4) = dikeluarkan
-const DEFAULT_LIMIT = -9; // dBFS: RMS tertinggi per 400 ms di atas ini dianggap terlalu keras
+const DEFAULT_LIMIT = -6; // dBFS: RMS tertinggi per 400 ms di atas ini dianggap terlalu keras
 const MAX_QUEUE = 60; // antrean pengukuran; sisanya diabaikan supaya HP tidak kewalahan saat dibanjiri
 
 const digits = (s) => String(s || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 
+const GROUPS_KEY = 'antistrollGroups'; // { "<jid grup>": true } - bawaan MATI, hanya grup yang diaktifkan sendiri
 const state = () => {
   const v = settings.get(KEY, null);
   const limit = v && Number.isFinite(Number(v.limit)) ? Number(v.limit) : DEFAULT_LIMIT;
-  return { on: !!(v && v.on), limit };
+  return { limit };
 };
-const isOn = () => state().on;
+const groupsOn = () => settings.get(GROUPS_KEY, {}) || {};
+// isOn(jid): aktif di grup itu? isOn(): ada minimal satu grup yang aktif?
+const isOn = (jid) => {
+  const g = groupsOn();
+  return jid ? !!g[jid] : Object.keys(g).some((k) => g[k]);
+};
+const setGroup = (jid, on) => {
+  const g = { ...groupsOn() };
+  if (on) g[jid] = true;
+  else delete g[jid];
+  settings.set(GROUPS_KEY, g);
+};
 const setState = (patch) => settings.set(KEY, { ...state(), ...patch });
 
 const stats = { checked: 0, deleted: 0, kicked: 0, notified: 0, failed: 0, skipOwner: 0, noAudio: 0, ok: 0, lastErr: '', since: Date.now() };
 
-// Keras atau tidak. clipping = sampel menempel di batas maksimum (khas suara "earrape").
-function verdict(m, limit) {
-  const loud = m.shortDb >= limit || (m.peakDb >= -0.3 && m.clipPct >= 1);
-  return loud;
+// Keras atau tidak (lebih teliti, supaya stiker bersuara biasa tidak salah dituduh). Mengembalikan alasan, atau '' kalau wajar.
+//  - angka ukur harus masuk akal (bukan NaN, durasi minimal 0,3 dtk, bukan hampir hening)
+//  - "terpotong berat": puncak menempel di batas maksimum dan >= 3% sampel terpotong (ciri khas suara earrape / rusak sengaja)
+//  - "keras terus-menerus": RMS 400 ms tertinggi di atas batas DAN rata-rata seluruh suara juga tinggi (satu ketukan/letupan singkat tidak dihitung)
+function judge(m, limit) {
+  const n = (v) => typeof v === 'number' && Number.isFinite(v);
+  if (!m || ![m.peakDb, m.rmsDb, m.shortDb, m.clipPct, m.ms].every(n)) return '';
+  if (m.ms < 300 || m.rmsDb < -50) return '';
+  if (m.peakDb >= -0.3 && m.clipPct >= 3) return 'terpotong berat';
+  if (m.shortDb >= limit && m.rmsDb >= limit - 5) return 'keras terus-menerus';
+  return '';
 }
+const verdict = (m, limit) => !!judge(m, limit);
 
 async function measure(cfg, audio) {
   const out = await sticker.convert(cfg, 'loudness', audio, false);
@@ -99,7 +120,7 @@ async function act(sock, msg, m, limit) {
   await sock.sendMessage(jid, { delete: msg.key }).catch(() => {});
   stats.deleted++;
   const n = addWarn(jid, who);
-  const why = `suara stikernya terlalu keras (${m.shortDb} dB, batas ${limit} dB)`;
+  const why = 'stiker bersuara ini berbahaya dan berindikasi konten 18+';
   if (n > MAX_WARN) {
     stats.kicked++;
     await sock
@@ -164,12 +185,33 @@ function rawNote(msg, type) {
   } catch (_) {}
 }
 
-function watch(sock, msg, cfg) {
-  noteType(msg);
+const MAX_AGE_SEC = 90; // hanya stiker yang BARU masuk; pesan lama yang menumpuk saat bot mati/sambung ulang tidak diperiksa
+function ageSec(msg) {
+  const t = msg.messageTimestamp;
+  const n = Number(t && typeof t.toNumber === 'function' ? t.toNumber() : t);
+  return n ? Date.now() / 1000 - n : 0;
+}
+const botOffHere = (jid) => {
   try {
-    if (!isOn()) return;
+    return require('./admin').groupOff(jid); // grup yang di .botgrup off: tidak dideteksi sama sekali
+  } catch (_) {
+    return false;
+  }
+};
+const seen = new Set(); // satu stiker hanya diperiksa sekali
+function firstTime(msg) {
+  const k = (msg.key.remoteJid || '') + '|' + (msg.key.id || '');
+  if (seen.has(k)) return false;
+  seen.add(k);
+  if (seen.size > 2000) seen.delete(seen.values().next().value);
+  return true;
+}
+
+function watch(sock, msg, cfg) {
+  try {
     const jid = msg.key.remoteJid || '';
-    if (!jid.endsWith('@g.us')) return;
+    if (!jid.endsWith('@g.us') || !isOn(jid) || botOffHere(jid)) return;
+    if (ageSec(msg) > MAX_AGE_SEC) return; // stiker lama (pesan menumpuk): jangan diperiksa
     const raw = sticker.soundOf(msg, false); // null = stiker biasa / bukan stiker: tidak ada yang dikerjakan
     if (msg.key.fromMe) {
       if (raw) {
@@ -178,16 +220,9 @@ function watch(sock, msg, cfg) {
       }
       return;
     }
-    if (!raw) {
-      // stiker masuk tapi suaranya tidak terbaca = stiker biasa, atau suaranya dibuang WhatsApp / tidak tertangkap
-      if (sticker.findSticker(msg)) {
-        stats.noAudio++;
-        sticker.noteSticker(msg);
-        console.log('[antistroll] stiker masuk tanpa suara terbaca:', jid, senderKey(msg));
-      }
-      return;
-    }
-    if (queued >= MAX_QUEUE) return;
+    if (!raw) return; // HANYA stiker bersuara yang diperiksa; stiker biasa / pesan lain diabaikan total (tidak dicatat, tidak dihitung)
+    noteType(msg);
+    if (queued >= MAX_QUEUE || !firstTime(msg)) return;
     queued++;
     chain = chain
       .then(() => check(sock, msg, cfg, raw))
@@ -218,7 +253,7 @@ async function notifyAdmins(sock, msg, m, limit) {
     `⚠️ *ANTI-STROLL: STIKER BERBAHAYA TERDETEKSI*\n` +
     `Admin: ${admins.map((a) => '@' + digits(a.id)).join(' ')}\n\n` +
     (tag ? `@${digits(tag)}` : 'Seorang anggota') +
-    ` mengirim stiker bersuara dengan suara SANGAT KERAS (${m.shortDb} dB, batas ${limit} dB).\n\n` +
+    ` mengirim stiker bersuara yang berbahaya dan berindikasi konten 18+.\n\n` +
     `❗ *Kenapa stiker ini berbahaya:*\n` +
     `• Suara yang mendadak sangat keras bisa merusak pendengaran, apalagi kalau diputar lewat headset/earphone.\n` +
     `• Mengagetkan dan mengganggu seisi grup (biasa dipakai untuk iseng/trolling "earrape").\n` +
@@ -252,7 +287,7 @@ async function notifyAdmins(sock, msg, m, limit) {
 
 async function check(sock, msg, cfg, raw) {
   const jid = msg.key.remoteJid;
-  if (!isOn() || !sticker.converterReady(cfg)) return;
+  if (!isOn(jid) || botOffHere(jid) || !sticker.converterReady(cfg)) return;
   for (const j of senderJids(msg)) {
     if (await protect.isProtected(sock, jid, j)) {
       stats.skipOwner++;
@@ -275,6 +310,7 @@ async function check(sock, msg, cfg, raw) {
   const { limit } = state();
   console.log('[antistroll] diukur:', jid, senderKey(msg), fmtM(m), 'batas', limit);
   if (!verdict(m, limit)) return;
+  if (!isOn(jid) || botOffHere(jid)) return; // status grup bisa berubah selama pengukuran
   const asAdmin = await botAdmin(sock, jid, true).catch(() => false); // data grup terbaru
   console.log('[antistroll] stiker keras terdeteksi:', jid, senderKey(msg), fmtM(m), asAdmin ? '(bot admin: hapus+warn)' : '(bot bukan admin: lapor admin)');
   if (asAdmin) await act(sock, msg, m, limit);
@@ -297,14 +333,14 @@ function statusText(cfg, jid) {
   const s = state();
   const up = Math.max(1, Math.round((Date.now() - stats.since) / 60_000));
   return (
-    `🔇 *Anti-Stroll*: ${s.on ? '✅ AKTIF' : '❌ MATI'}\n` +
+    `🔇 *Anti-Stroll* di grup ini: ${jid.endsWith('@g.us') ? (isOn(jid) ? '✅ AKTIF' : '❌ MATI') : '(buka di dalam grup)'}\nGrup yang mengaktifkan: ${Object.keys(groupsOn()).length} (bawaan MATI, diaktifkan per grup)\n` +
     `Batas kekerasan: *${s.limit} dB* (makin besar angkanya makin longgar)\n\n` +
     `• Stiker bersuara yang terlalu keras langsung dihapus\n` +
     `• Peringatan 1/${MAX_WARN} sampai ${MAX_WARN}/${MAX_WARN}, pelanggaran ke-${MAX_WARN + 1} (lebih dari ${MAX_WARN}) = dikeluarkan\n` +
     `• Bot ADMIN: hapus + warn + kick. Bot BUKAN admin: men-tag semua admin + penjelasan bahaya stiker (maks 1x/menit)\n• Owner, co-owner, dan bot tidak pernah dikenai tindakan\n\n` +
     `📊 Sejak ${up} menit lalu: ${stats.checked} stiker diukur, ${stats.deleted} dihapus, ${stats.kicked} dikeluarkan, ${stats.notified} dilaporkan ke admin, ${stats.failed} gagal diukur.\n` +
-    `🔎 Dilewati: ${stats.skipOwner} stiker dari owner/bot sendiri, ${stats.noAudio} stiker masuk tanpa suara terbaca.${stats.lastErr ? '\nGalat ukur terakhir: ' + stats.lastErr : ''}\n\n` +
-    `Versi kode: antistroll-v10 (tag semua admin saat bot bukan admin)\n` +
+    `🔎 Dilewati: ${stats.skipOwner} stiker bersuara dari owner/bot sendiri.${stats.lastErr ? '\nGalat ukur terakhir: ' + stats.lastErr : ''}\n\n` +
+    `Versi kode: antistroll-v12 (deteksi lebih teliti, hanya stiker baru, grup botgrup off dilewati)\n` +
     (() => {
       const a = rawTypes.get(jid) || [];
       if (!a.length) return 'Pesan mentah dari WhatsApp (non-teks) di chat ini: belum ada yang sampai ke bot.\n';
@@ -316,7 +352,7 @@ function statusText(cfg, jid) {
       return 'Pesan non-teks terakhir di chat ini (jenis yang diterima bot):\n' + a.map((x) => '• ' + Math.round((Date.now() - x.t) / 1000) + ' dtk lalu: ' + x.keys + (x.unk ? ' [field tak dikenal ' + x.unk + ']' : '') + (x.fromMe ? ' (dari bot)' : '')).join('\n') + '\n';
     })() +
     (sticker.lastStickerInfo(jid) ? `Struktur stiker terakhir di chat ini:\n${sticker.lastStickerInfo(jid)}\n\n` : `Belum ada stiker masuk di chat ini sejak bot hidup.\n\n`) +
-    `Pakai: ${cfg.prefix}antistroll on | off | status | batas <dB> | cek (balas stiker) | reset @orang`
+    `Pakai: ${cfg.prefix}antistroll on | off | status | batas <dB> | cek (balas stiker) | list | reset @orang`
   );
 }
 
@@ -327,18 +363,22 @@ const commands = {
     const a = (args[0] || '').toLowerCase();
     const p = cfg.prefix;
     if (['on', 'aktif', '1', 'nyala'].includes(a)) {
-      setState({ on: true });
+      const gj = msg.key.remoteJid;
+      if (!gj.endsWith('@g.us')) return reply(`Anti-Stroll diaktifkan per grup. Ketik ${p}antistroll on di dalam grup yang mau dilindungi.`);
+      setGroup(gj, true);
       const note = sticker.converterReady(cfg)
         ? ''
         : '\n\n⚠️ Pengubah bawaan Android belum siap, jadi suara belum bisa diukur. Fitur ini hanya jalan di aplikasi Bot Roma.';
       return reply(
-        `🔇 Anti-Stroll *AKTIF*.\nStiker bersuara yang suaranya terlalu keras akan langsung dihapus, pengirim diberi peringatan (maks ${MAX_WARN}x), lalu dikeluarkan kalau melanggar lagi.\n` +
-          `Kalau bot admin: dihapus + warn + kick. Kalau bot bukan admin: hanya memberi tahu semua admin grup. Ketik ${p}antistroll status untuk detail.${note}`
+        `🔇 Anti-Stroll *AKTIF di grup ini saja*.\nStiker bersuara yang berbahaya akan langsung dihapus, pengirim diberi peringatan (maks ${MAX_WARN}x), lalu dikeluarkan kalau melanggar lagi.\n` +
+          `Kalau bot admin: dihapus + warn + kick. Kalau bot bukan admin: men-tag semua admin. Grup lain tidak terpengaruh. Ketik ${p}antistroll status untuk detail.${note}`
       );
     }
     if (['off', 'mati', '0', 'nonaktif'].includes(a)) {
-      setState({ on: false });
-      return reply('Anti-Stroll *DIMATIKAN*. Stiker bersuara tidak lagi diperiksa.');
+      const gj = msg.key.remoteJid;
+      if (!gj.endsWith('@g.us')) return reply(`Ketik ${p}antistroll off di dalam grup yang mau dimatikan.`);
+      setGroup(gj, false);
+      return reply('Anti-Stroll *DIMATIKAN di grup ini*. Stiker bersuara di grup ini tidak lagi diperiksa.');
     }
     if (a === 'batas') {
       const v = parseFloat(String(args[1] || '').replace(',', '.'));
@@ -370,12 +410,31 @@ const commands = {
         const { limit } = state();
         return reply(
           `🔎 *Hasil ukur suara stiker*${fb ? '\n(stiker yang dibalas tidak membawa suara, memakai stiker bersuara terakhir di chat ini)' : ''}\n• ${fmtM(m)}\n• Lama: ${(m.ms / 1000).toFixed(1)} dtk\n\n` +
-            `Batas sekarang ${limit} dB → ${verdict(m, limit) ? '🔊 TERLALU KERAS (akan dihapus)' : '✅ masih wajar'}` +
+            `Batas sekarang ${limit} dB → ${judge(m, limit) ? '🔊 TERLALU KERAS (' + judge(m, limit) + ', akan ditindak)' : '✅ masih wajar'}` +
             (fb ? '\n\n⚠️ Angka di atas BUKAN dari stiker yang Anda balas (stikernya tidak membawa suara yang terbaca bot).\n' + sticker.soundDebug(msg) : '')
         );
       } catch (e) {
         return reply('Gagal mengukur suara: ' + ((e && e.message) || e));
       }
+    }
+    if (['list', 'daftar'].includes(a)) {
+      const jids = Object.keys(groupsOn()).filter((k) => groupsOn()[k]);
+      if (!jids.length) return reply(`Belum ada grup yang mengaktifkan Anti-Stroll. Ketik ${p}antistroll on di dalam grup untuk mengaktifkannya.`);
+      const names = await Promise.all(
+        jids.map(async (j) => {
+          try {
+            const meta = await loadMeta(sock, j, false);
+            return (meta && meta.subject) || null;
+          } catch (_) {
+            return null; // bot sudah keluar dari grup / data tidak bisa diambil
+          }
+        })
+      );
+      return reply(
+        `🔇 *Grup dengan Anti-Stroll AKTIF* (${jids.length})\n\n` +
+          jids.map((j, i) => `${i + 1}. ${names[i] || '(nama tidak terbaca)'}`).join('\n') +
+          `\n\nMatikan di grup tertentu dengan ${p}antistroll off (diketik di grup itu).`
+      );
     }
     if (a === 'reset') {
       const t = targetOf(msg);

@@ -71,6 +71,26 @@ function blocked(msg, cfg) {
   return false;
 }
 
+// ---------- Gerbang "bot mati di grup" ----------
+// groupOff(jid): true kalau bot dimatikan di grup itu (.botgrup off / .botgrup semua off / .botoff).
+// Dipakai index.js supaya SEMUA aktivitas otomatis (welcome, pemberitahuan, antistroll, timer game, pengingat, dll.)
+// ikut berhenti di grup itu. Satu-satunya pengecualian: balasan untuk perintah owner/co-owner.
+const { AsyncLocalStorage } = require('async_hooks');
+const ownerCtx = new AsyncLocalStorage();
+function groupOff(jid) {
+  if (!jid || !String(jid).endsWith('@g.us')) return false;
+  if (settings.get('bot', {}).groups === false) return true;
+  return !!(settings.get('botoff', {}) || {})[jid];
+}
+// Jalankan fn dalam konteks pesan; owner=true berarti pengirimnya owner/co-owner/akun bot sendiri (boleh membalas walau grup dimatikan).
+const withCtx = (owner, fn) => ownerCtx.run({ owner: !!owner }, fn);
+const ownerContext = () => {
+  const c = ownerCtx.getStore();
+  return !!(c && c.owner);
+};
+// true = pengiriman ke chat ini harus DIBUANG (grup mati dan bukan balasan perintah owner)
+const muteSend = (jid) => groupOff(jid) && !ownerContext();
+
 function applyPrefix(cfg) {
   const sp = settings.get('prefix', null);
   if (sp && typeof sp === 'string') cfg.prefix = sp;
@@ -338,7 +358,7 @@ const commands = {
       }
       if (v) delete off[jid]; else off[jid] = true;
       settings.set('botoff', off);
-      return reply(v ? '✅ Bot diaktifkan di grup ini.' : '⛔ Bot dinonaktifkan di grup ini (dibiarkan). Hanya owner yang masih bisa memakai perintah. Nyalakan lagi dengan ' + cfg.prefix + 'botgrup on');
+      return reply(v ? '✅ Bot diaktifkan di grup ini.' : '⛔ Bot dinonaktifkan di grup ini: semua aktivitas bot (balasan, welcome, pemberitahuan, antistroll, pengingat, game, dll.) berhenti total. Hanya owner yang masih bisa memakai perintah. Nyalakan lagi dengan ' + cfg.prefix + 'botgrup on');
     }
     if (v === null) return reply(`Bot di SEMUA grup: ${bot.groups === false ? 'MATI' : 'AKTIF'}.\nPakai: ${cfg.prefix}botgrup semua on/off (atau botgrup on/off di dalam grup untuk grup itu saja)`);
     settings.set('bot', { ...bot, groups: v });
@@ -1010,4 +1030,4 @@ commands.removeowner = commands.hapusowner;
 commands.globalchat = commands.siaran;
 commands.listblacklist = commands.listbl;
 
-module.exports = { commands, blocked, applyPrefix, isCoOwner, isMainOwner };
+module.exports = { commands, blocked, applyPrefix, isCoOwner, isMainOwner, groupOff, withCtx, ownerContext, muteSend };

@@ -704,7 +704,7 @@ const CATALOG = {
       it('izinchat', 'izinchat', 'ketik di chat/grup lain untuk ikut dilayani saat mode fokus ON'),
       it('cabutchat', 'cabutchat', 'ketik di chat yang diizinkan untuk mencabut izinnya'),
       it('antibanwa', 'antibanwa on/off/ketat/status', 'anti-ban WhatsApp: jeda kirim acak, batas pesan/menit, abaikan spam perintah'),
-      it('antistroll', 'antistroll on/off/status/batas/cek', 'hapus otomatis stiker bersuara yang suaranya terlalu keras, pengirim di-warn 1-4, lebih dari 4x dikeluarkan. Kalau bot bukan admin, men-tag semua admin + menjelaskan bahaya stikernya'),
+      it('antistroll', 'antistroll on/off/list/status/batas/cek', 'hapus otomatis stiker bersuara yang berbahaya (bawaan mati, aktifkan per grup dengan mengetik on di grup itu), pengirim di-warn 1-4, lebih dari 4x dikeluarkan. Kalau bot bukan admin, men-tag semua admin + menjelaskan bahaya stikernya'),
     ]),
     cat('💬', 'Balasan Otomatis', '', [
       it('tambah', 'tambah kata | balasan', 'tambah balasan otomatis'),
@@ -736,6 +736,7 @@ const CATALOG = {
       it('botinfo', 'botinfo', 'info bot (RAM, aktif, jumlah grup)'),
       it('cleartemp', 'cleartemp', 'bersihkan file sementara'),
       it('menulengkap', 'menulengkap on / off', 'on = menu ada penjelasan singkat, off = nama perintah saja'),
+      it('menulipat', 'menulipat on / off', 'on = daftar perintah menu terlipat di balik \"Baca selengkapnya\", off = tampil terbuka semua'),
       it('menuon menuoff menustatus', 'menuon / menuoff / menustatus', 'tampilkan/sembunyikan menu untuk member'),
       it('aistatus', 'aistatus', 'cek pengaturan Chat AI (key diisi di aplikasi)'),
     ]),
@@ -863,6 +864,10 @@ const totalAll = () => new Set(['public', 'admin', 'owner'].flatMap((l) => (CATA
 
 // Mode menu: true = ada penjelasan singkat tiap perintah, false = nama perintah saja (!menulengkap on/off)
 const lengkap = () => settings.get('menulengkap', true) !== false;
+// Menu terlipat: hanya judul/kotak info yang terlihat, daftar perintah di balik "Baca selengkapnya" (bawaan AKTIF, diatur owner: menulipat on/off)
+const lipat = () => settings.get('menulipat', true) !== false;
+const READMORE = String.fromCharCode(8206).repeat(4001);
+const fold = (visible, hidden) => (lipat() ? `${visible}\n${READMORE}\n${hidden}` : `${visible}\n\n${hidden}`);
 
 // Baris satu perintah. mode 'list' = di daftar menu (singkat, atau nama saja kalau menulengkap off);
 // mode 'item' = panduan satu perintah (!menu <perintah>): penjelasan utuh + nama lainnya.
@@ -924,7 +929,8 @@ function hub(level, p, who, rank) {
     `🔗 Menu lain: ${others.map((x) => p + x).join('  •  ')}`,
     `_${BOT_NAME}: seru, cepat, dan selalu siap bantu_ ✨`,
   ].join('\n');
-  return [sapa, head, ...body, foot].join('\n\n');
+  const hint = '📖 _Ketuk *Baca selengkapnya* di bawah untuk melihat daftar perintahnya_ 👇';
+  return fold([sapa, head, ...(lipat() ? [hint] : [])].join('\n\n'), [...body, foot].join('\n\n'));
 }
 
 function resolve(level, arg) {
@@ -953,12 +959,13 @@ function render(level, arg, p, who, rank) {
 
 // Daftar per tingkat akses: dikelompokkan per kategori, tiap perintah disertai penjelasannya.
 function compact(title, sections, p, foot) {
-  let out = title;
+  let out = '';
   for (const [h, cats] of sections) {
     if (h) out += `\n\n━━ ${h} ━━`;
     for (const c of cats) out += `\n\n${boxFull(c, p)}`;
   }
-  return out + (foot ? `\n\n${foot}` : '');
+  const hidden = out.replace(/^\n+/, '') + (foot ? `\n\n${foot}` : '');
+  return fold(lipat() ? `${title}\n\n📖 _Ketuk *Baca selengkapnya* di bawah untuk melihat daftar perintahnya_ 👇` : title, hidden);
 }
 
 // Menu dikirim SATU pesan utuh. Hanya kalau melewati batas WhatsApp (sekitar 65 ribu karakter)
@@ -1055,6 +1062,21 @@ const commands = {
       );
     }
     return reply(`Menu lengkap sekarang: ${lengkap() ? 'AKTIF' : 'MATI'}\nPakai: ${cfg.prefix}menulengkap on / off`);
+  },
+
+  // Owner: !menulipat on = daftar perintah di menu terlipat ("Baca selengkapnya"), off = menu tampil terbuka semua
+  menulipat: async ({ reply, cfg, args, isOwner }) => {
+    if (!isOwner) return reply('Perintah ini khusus owner.');
+    const v = String(args[0] || '').toLowerCase();
+    if (v === 'on' || v === 'off') {
+      settings.set('menulipat', v === 'on');
+      return reply(
+        v === 'on'
+          ? '✅ Menu terlipat AKTIF: menu publik, admin, dan owner hanya menampilkan judul, daftar perintah dibuka lewat "Baca selengkapnya".'
+          : '✅ Menu terlipat MATI: menu tampil terbuka semua tanpa "Baca selengkapnya".'
+      );
+    }
+    return reply(`Menu terlipat sekarang: ${lipat() ? 'AKTIF' : 'MATI'}\nPakai: ${cfg.prefix}menulipat on / off`);
   },
 
   menu: async ({ reply, cfg, args, msg, isOwner }) => say(reply, render('public', args.join(' '), cfg.prefix, msg && msg.pushName, rankOf(isOwner, msg))),

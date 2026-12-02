@@ -502,35 +502,58 @@ async function startInner() {
   // .antibanwa on: pesan keluar diberi jeda acak + batas per menit (lihat antiban.js). Kalau mati = langsung kirim seperti biasa.
   sock.sendMessage = (...args) => antiban.wrap(sock, sendInner, args);
 
-  sock.ev.on('creds.update', saveCreds);
-  // Isi & segarkan cache metadata grup; buang kalau anggota/pengaturan berubah supaya tidak basi
-  sock.ev.on('groups.upsert', (gs) => { for (const g of gs) groupCache.set(g.id, { m: g, t: Date.now() }); });
-  sock.ev.on('groups.update', (us) => { for (const u of us) groupCache.delete(u.id); });
-  sock.ev.on('group-participants.update', (ev) => groupCache.delete(ev.id));
-
-  // Anti telepon: tolak panggilan masuk kalau .anticall on
-  sock.ev.on('call', async (calls) => {
-    if (!settings.get('anticall', false)) return;
-    for (const c of calls) {
-      if (c.status !== 'offer') continue;
-      try {
-        await sock.rejectCall(c.id, c.from);
-        await sock.sendMessage(c.from, { text: 'Maaf, bot tidak menerima telepon. Panggilan otomatis ditolak.' });
-      } catch (_) {}
-    }
-  });
-  // Status selalu online: kirim presence tiap 50 detik selama tersambung
-  const onlineTimer = setInterval(() => {
-    if (sock !== currentSock || !settings.get('markonline', false)) return;
-    sock.sendPresenceUpdate('available').catch(() => {});
-  }, 50000);
-  if (onlineTimer.unref) onlineTimer.unref();
-  sock.ev.on('connection.update', (u) => { if (u.connection === 'close') clearInterval(onlineTimer); });
+  // GERBANG "BOT MATI DI GRUP": kalau .botgrup off (atau semua off / .botoff) aktif untuk sebuah grup, semua kiriman bot ke grup itu
+  // dibuang (balasan, welcome, pemberitahuan, antistroll, pengingat, timer game, status mengetik, dll.).
+  // Yang masih boleh: balasan untuk perintah owner/co-owner (supaya owner bisa menyalakannya lagi).
+  const fakeSent = (jid) => ({ key: { remoteJid: jid, fromMe: true, id: 'DIBLOKIR-BOT-MATI' }, message: {}, blocked: true });
+  // Lapis kedua: tiap pesan yang SENGAJA dikirim lewat gerbang di atas dicatat id-nya. Kalau ada pesan dari bot di grup yang botnya mati
+  // tapi id-nya TIDAK tercatat (bocor lewat jalur lain), langsung dihapus saat itu juga (lihat messages.upsert).
+  const sentOk = new Set();
+  const noteSent = (id) => {
+    sentOk.add(id);
+    if (sentOk.size > 3000) sentOk.delete(sentOk.values().next().value);
+  };
+  const ID_PREFIX = String(generateMessageID()).slice(0, 4); // awalan id buatan Baileys (pesan ketikan manual dari HP punya awalan lain)
+  const withId = (jid, opts) => {
+    if (!String(jid).endsWith('@g.us')) return opts;
+    const o = { ...(opts || {}) };
+    if (!o.messageId) o.messageId = generateMessageID();
+    selfreply.markSent(o.messageId); // sama seperti sendInner: cegah bot memproses gema pesannya sendiri
+    noteSent(o.messageId);
+    return o;
+  };
+  const gateRawSend = sock.sendMessage;
+  sock.sendMessage = (jid, content, opts, ...rest) =>
+    admin.muteSend(jid) ? Promise.resolve(fakeSent(jid)) : gateRawSend(jid, content, withId(jid, opts), ...rest);
+  if (typeof sock.relayMessage === 'function') {
+    const rawRelay = sock.relayMessage;
+    sock.relayMessage = (jid, message, opts, ...rest) =>
+      admin.muteSend(jid) ? Promise.resolve('') : rawRelay.call(sock, jid, message, withId(jid, opts), ...rest);
+  }
+  if (typeof sock.sendPresenceUpdate === 'function') {
+    const rawPresence = sock.sendPresenceUpdate;
+    sock.sendPresenceUpdate = (type, toJid, ...rest) => (admin.muteSend(toJid) ? Promise.resolve() : rawPresence.call(sock, type, toJid, ...rest));
+  }
+  // Pesan bot yang lolos ke grup yang botnya mati: hapus untuk semua orang SEKARANG JUGA.
+  // Pesan yang diketik manual owner dari HP tidak disentuh (id-nya bukan buatan bot).
+  const killLeak = (msg) => {
+    try {
+      const jid = msg.key && msg.key.remoteJid;
+      if (!msg.key || !msg.key.fromMe || !jid || !jid.endsWith('@g.us')) return;
+      if (!admin.groupOff(jid)) return;
+      const id = msg.key.id || '';
+      if (sentOk.has(id) || !id.startsWith(ID_PREFIX)) return;
+      if (msg.message && msg.message.protocolMessage) return; // penghapusan/pesan sistem
+      console.log('[botgrup off] pesan bot bocor ke grup yang dimatikan, dihapus:', jid, id);
+      gateRawSend(jid, { delete: msg.key }).catch(() => {});
+    } catch (_) {}
+  };
 
   // Anggota baru masuk grup -> pesan sambutan (kalau fitur welcome dinyalakan di grup itu),
   // lalu cek blacklist dan captcha (kalau dinyalakan)
   sock.ev.on('group-participants.update', (ev) => {
     if (fokus.blocksJid(ev.id)) return; // mode fokus: grup ini tidak dilayani
+    if (admin.groupOff(ev.id)) return; // bot dimatikan di grup ini (.botgrup off): tidak ada welcome/pemberitahuan apa pun
     group.onParticipants(sock, ev).catch((e) => console.log('Gagal welcome:', e.message));
     security.onParticipants(sock, ev).catch((e) => console.log('Gagal cek anggota baru:', e.message));
     grupplus.onParticipants(sock, ev).catch((e) => console.log('Gagal catat anggota baru:', e.message));
@@ -540,6 +563,8 @@ async function startInner() {
 
   // Perubahan nama/deskripsi/pengaturan grup -> pemberitahuan (kalau owner menyalakan notifgrup)
   sock.ev.on('groups.update', (updates) => {
+    updates = (updates || []).filter((u) => !admin.groupOff(u && u.id)); // grup yang botnya dimatikan: tidak ada pemberitahuan
+    if (!updates.length) return;
     guardian.onGroupsUpdate(sock, updates, cfg).catch((e) => console.log('Gagal pemberitahuan grup:', e.message));
     security.onGroupsUpdate(sock, updates, cfg).catch((e) => console.log('Gagal updgroup:', e.message));
   });
@@ -673,6 +698,7 @@ async function startInner() {
     // di tengah jalan, perintah yang belum sempat diproses tidak hilang.
     const todo = [];
     for (const msg of messages) {
+      killLeak(msg); // pesan bot yang bocor ke grup yang botnya mati: langsung dihapus
       try { antistroll.rawNote(msg, type); } catch (_) {}
       // Simpan media sekali lihat SEBELUM penyaringan apa pun (termasuk pesan yang menumpuk saat bot mati)
       rvo.capture(sock, msg).catch((e) => console.log('Gagal simpan sekali lihat:', e.message));
@@ -693,7 +719,7 @@ async function startInner() {
           const c0 = msg.message;
           if ((c0.stickerMessage || c0.__unk) && !stromSeen(msg)) {
             try { require('./sticker').indexSound(msg); } catch (_) {}
-            if (antistroll.isOn()) antistroll.watch(sock, msg, cfg);
+            if (antistroll.isOn() && !admin.groupOff(msg.key.remoteJid)) antistroll.watch(sock, msg, cfg);
           }
         } catch (_) {}
       }
@@ -715,8 +741,8 @@ async function startInner() {
       todo.push(msg);
       try {
         if (!msg.key.fromMe) {
-          if (settings.get('autoread', false)) sock.readMessages([msg.key]).catch(() => {});
-          if (settings.get('autotyping', false)) sock.sendPresenceUpdate('composing', msg.key.remoteJid).catch(() => {});
+          if (settings.get('autoread', false) && !admin.groupOff(msg.key.remoteJid)) sock.readMessages([msg.key]).catch(() => {});
+          if (settings.get('autotyping', false) && !admin.groupOff(msg.key.remoteJid)) sock.sendPresenceUpdate('composing', msg.key.remoteJid).catch(() => {});
         }
       } catch (_) {}
     }
@@ -766,15 +792,19 @@ async function processMessage(sock, msg, opts) {
     // Pengirim diban / bot dimatikan di grup ini -> abaikan (owner tidak terpengaruh)
     if (admin.blocked(msg, cfg)) return;
     // (.antistroll sudah dipanggil lebih awal di messages.upsert)
-    // Penjaga global owner (antispam/antivirtex/antibug) paling awal; true = sudah ditangani
-    if (!opts.resumed && (await guardian.onMessage(sock, msg, cfg))) return;
-    // Keamanan grup (dan perintah keamanan) diproses lebih dulu; true = sudah ditangani
-    if (!opts.resumed && (await security.onMessage(sock, msg, cfg))) return;
-    // Penjaga tambahan: kata jebakan & masa percobaan anggota baru (grupplus.js)
-    if (!opts.resumed && (await grupplus.guard(sock, msg, cfg))) return;
-    // Grup di-mute (!mute tanpa @orang): pesan non-admin dihapus, admin/owner/bot bebas
-    if (!opts.resumed && (await group.gate(sock, msg, security.ownerOf(msg, cfg)))) return;
-    await handleMessage(sock, msg, cfg, opts);
+    // Semua yang di bawah ini jalan dalam konteks pengirim: kalau grup dimatikan (.botgrup off), hanya perintah owner yang boleh dibalas.
+    const isOwnerMsg = !!msg.key.fromMe || admin.isMainOwner(msg, cfg) || admin.isCoOwner(msg);
+    await admin.withCtx(isOwnerMsg, async () => {
+      // Penjaga global owner (antispam/antivirtex/antibug) paling awal; true = sudah ditangani
+      if (!opts.resumed && (await guardian.onMessage(sock, msg, cfg))) return;
+      // Keamanan grup (dan perintah keamanan) diproses lebih dulu; true = sudah ditangani
+      if (!opts.resumed && (await security.onMessage(sock, msg, cfg))) return;
+      // Penjaga tambahan: kata jebakan & masa percobaan anggota baru (grupplus.js)
+      if (!opts.resumed && (await grupplus.guard(sock, msg, cfg))) return;
+      // Grup di-mute (!mute tanpa @orang): pesan non-admin dihapus, admin/owner/bot bebas
+      if (!opts.resumed && (await group.gate(sock, msg, security.ownerOf(msg, cfg)))) return;
+      await handleMessage(sock, msg, cfg, opts);
+    });
   } catch (e) {
     console.log('Error handler:', e.message);
   }
