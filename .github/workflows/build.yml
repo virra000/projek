@@ -1,18 +1,15 @@
-name: Build APK dari ZIP
+name: Build APK
 
-# Cara pakai: cukup upload (commit) file .zip kode bot ke root repo ini.
-# Workflow otomatis mengekstrak zip, membangun APK, lalu membuat GitHub Release.
 on:
   push:
     branches: [main]
-    paths:
-      - '*.zip'
-      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
   contents: write
 
+# Satu build pada satu waktu, supaya nomor build (versionCode) dan rilis selalu berurutan
+# dan pembuatan keystore tetap tidak saling tabrak.
 concurrency:
   group: build-apk
   cancel-in-progress: false
@@ -20,30 +17,35 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: build_src
     steps:
       - uses: actions/checkout@v4
 
-      # 0. Ekstrak zip -> folder build_src
-      - name: Ekstrak ZIP
-        working-directory: .
+      # 0. AUTO-EKSTRAK ZIP: cukup upload SATU file .zip utuh (mis. Romabot-update.zip) ke folder paling luar repo.
+      #    Isinya otomatis diekstrak dan menimpa file lama, zip-nya dihapus, hasilnya di-commit, lalu APK dibuild.
+      #    Yang TIDAK pernah ditimpa: .github/ (workflow ini), keystore/, .git/, node_modules/.
+      - name: Ekstrak zip pembaruan (kalau ada)
         run: |
           set -e
-          ZIP=$(ls -t *.zip 2>/dev/null | head -1)
-          [ -n "$ZIP" ] || { echo "Tidak ada file .zip di root repo"; exit 1; }
-          echo "Memakai: $ZIP"
-          rm -rf tmp_extract build_src
-          mkdir tmp_extract
-          unzip -q "$ZIP" -d tmp_extract
-          # Cari folder yang berisi package.json (zip boleh punya folder induk atau tidak)
-          PJ=$(find tmp_extract -maxdepth 3 -name package.json -not -path '*/node_modules/*' | head -1)
-          [ -n "$PJ" ] || { echo "package.json tidak ditemukan di dalam zip"; exit 1; }
-          mv "$(dirname "$PJ")" build_src
-          ls build_src
+          if ! ls ./*.zip > /dev/null 2>&1; then echo "Tidak ada file zip di folder utama, lanjut build biasa."; exit 0; fi
+          Z="$(ls -t ./*.zip | head -1)"
+          echo "Mengekstrak: $Z"
+          UPD="$RUNNER_TEMP/upd"; rm -rf "$UPD"; mkdir -p "$UPD"
+          unzip -q -o "$Z" -d "$UPD"
+          SRC="$UPD"
+          # kalau isi zip dibungkus satu folder, masuk ke folder itu
+          if [ "$(ls -A "$UPD" | wc -l)" -eq 1 ] && [ -d "$UPD/$(ls -A "$UPD")" ]; then SRC="$UPD/$(ls -A "$UPD")"; fi
+          rm -rf "$SRC/.github" "$SRC/keystore" "$SRC/.git" "$SRC/node_modules" "$SRC/dist"
+          if [ ! -f "$SRC/package.json" ] || [ ! -d "$SRC/src" ]; then echo "::error::Isi zip tidak lengkap (tidak ada package.json atau folder src). Dibatalkan."; exit 1; fi
+          cp -a "$SRC"/. .
+          rm -f ./*.zip
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Pembaruan otomatis dari zip: $(basename "$Z")" || echo "Tidak ada perubahan."
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"
 
-      # 1. Bundle bot WhatsApp
+      # 1. Bundle bot WhatsApp jadi satu file, lalu taruh di dalam APK
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -51,6 +53,10 @@ jobs:
       - run: npm run build
       - name: Masukkan bot ke dalam APK
         run: cp dist/bot.js app/src/main/assets/bot.js
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bot
+          path: dist/bot.js
 
       # 2. Node.js untuk Android (nodejs-mobile)
       - uses: actions/setup-java@v4
@@ -74,9 +80,11 @@ jobs:
           mkdir -p app/libnode/bin app/libnode/include
           cp -r "$BIN"/. app/libnode/bin/
           cp -r "$INC"/. app/libnode/include/
+          ls app/libnode/bin app/libnode/include | head
 
-      # 3. Keystore: dari secret kalau ada, kalau tidak pakai keystore/wabotroma.jks di dalam zip.
-      #    Keystore HARUS sama tiap build supaya APK baru bisa menimpa yang lama.
+      # 3. Kunci tanda tangan HARUS sama di setiap build, kalau tidak APK baru gagal dipasang
+      #    sebagai update. Pilihan: secret WABOTROMA_KEYSTORE_BASE64 (+ _PASSWORD, _KEY_ALIAS, _KEY_PASSWORD),
+      #    atau keystore tetap di repo (keystore/wabotroma.jks) yang dibuat otomatis SEKALI.
       - name: Siapkan keystore penandatangan
         id: ks
         env:
@@ -90,14 +98,19 @@ jobs:
             exit 0
           fi
           if [ ! -f keystore/wabotroma.jks ]; then
-            echo "::warning::keystore tidak ada di zip, membuat baru. APK tidak bisa menimpa versi lama yang tanda tangannya beda."
             mkdir -p keystore
             keytool -genkeypair -keystore keystore/wabotroma.jks -storetype PKCS12 \
               -storepass wabotroma-repo-key -keypass wabotroma-repo-key \
               -alias wabotroma -keyalg RSA -keysize 2048 -validity 36500 \
               -dname "CN=Bot Roma, O=byhasstudio"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add keystore/wabotroma.jks
+            git commit -m "Tambah keystore tetap untuk menandatangani APK"
+            git pull --rebase origin "$GITHUB_REF_NAME"
+            git push origin "HEAD:$GITHUB_REF_NAME"
           fi
-          echo "path=$GITHUB_WORKSPACE/build_src/keystore/wabotroma.jks" >> "$GITHUB_OUTPUT"
+          echo "path=$GITHUB_WORKSPACE/keystore/wabotroma.jks" >> "$GITHUB_OUTPUT"
           echo "source=repo" >> "$GITHUB_OUTPUT"
 
       # 4. Build APK
@@ -111,13 +124,17 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: BotRoma-debug
-          path: build_src/app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/app-debug.apk
 
-      # 5. GitHub Release (dibaca UpdateChecker di aplikasi)
+      # 5. GitHub Release baru tiap build sukses. Inilah yang dibaca aplikasi (UpdateChecker)
+      #    setiap dibuka untuk tahu ada versi baru.
+      - name: Tentukan tag rilis
+        id: tag
+        run: echo "tag=build-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
       - name: Buat GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ github.run_number }}
-          name: Bot Roma build-${{ github.run_number }}
-          files: build_src/app/build/outputs/apk/debug/app-debug.apk
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Bot Roma ${{ steps.tag.outputs.tag }}
+          files: app/build/outputs/apk/debug/app-debug.apk
           make_latest: true
