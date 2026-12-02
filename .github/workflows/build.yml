@@ -1,140 +1,36 @@
-name: Build APK
+name: Pulihkan (batalkan ekstrak zip otomatis)
+
+# Jalankan MANUAL: tab Actions -> "Pulihkan (batalkan ekstrak zip otomatis)" -> Run workflow.
+# Membatalkan commit terakhir berjudul "Pembaruan otomatis dari zip" sehingga isi repo kembali persis seperti
+# sebelum zip diekstrak. Zip yang dulu kamu upload TIDAK dikembalikan ke folder utama.
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
-# Satu build pada satu waktu, supaya nomor build (versionCode) dan rilis selalu berurutan
-# dan pembuatan keystore tetap tidak saling tabrak.
-concurrency:
-  group: build-apk
-  cancel-in-progress: false
-
 jobs:
-  build:
+  pulihkan:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      # 0. AUTO-EKSTRAK ZIP: cukup upload SATU file .zip utuh (mis. Romabot-update.zip) ke folder paling luar repo.
-      #    Isinya otomatis diekstrak dan menimpa file lama, zip-nya dihapus, hasilnya di-commit, lalu APK dibuild.
-      #    Yang TIDAK pernah ditimpa: .github/ (workflow ini), keystore/, .git/, node_modules/.
-      - name: Ekstrak zip pembaruan (kalau ada)
+        with:
+          fetch-depth: 0
+      - name: Batalkan commit ekstrak otomatis terakhir
         run: |
           set -e
-          if ! ls ./*.zip > /dev/null 2>&1; then echo "Tidak ada file zip di folder utama, lanjut build biasa."; exit 0; fi
-          Z="$(ls -t ./*.zip | head -1)"
-          echo "Mengekstrak: $Z"
-          UPD="$RUNNER_TEMP/upd"; rm -rf "$UPD"; mkdir -p "$UPD"
-          unzip -q -o "$Z" -d "$UPD"
-          SRC="$UPD"
-          # kalau isi zip dibungkus satu folder, masuk ke folder itu
-          if [ "$(ls -A "$UPD" | wc -l)" -eq 1 ] && [ -d "$UPD/$(ls -A "$UPD")" ]; then SRC="$UPD/$(ls -A "$UPD")"; fi
-          rm -rf "$SRC/.github" "$SRC/keystore" "$SRC/.git" "$SRC/node_modules" "$SRC/dist"
-          if [ ! -f "$SRC/package.json" ] || [ ! -d "$SRC/src" ]; then echo "::error::Isi zip tidak lengkap (tidak ada package.json atau folder src). Dibatalkan."; exit 1; fi
-          cp -a "$SRC"/. .
-          rm -f ./*.zip
+          SHA="$(git log --format='%H' --grep='^Pembaruan otomatis dari zip' -n 1)"
+          if [ -z "$SHA" ]; then echo "::error::Tidak ada commit 'Pembaruan otomatis dari zip' di riwayat."; exit 1; fi
+          echo "Membatalkan commit: $SHA"
+          git log -1 --format='%h %s (%an, %ad)' "$SHA"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -m "Pembaruan otomatis dari zip: $(basename "$Z")" || echo "Tidak ada perubahan."
-          git pull --rebase origin "$GITHUB_REF_NAME"
+          git revert --no-edit "$SHA"
+          # zip yang ikut kembali karena pembatalan dihapus lagi, supaya tidak diekstrak ulang di build berikutnya
+          if ls ./*.zip > /dev/null 2>&1; then
+            git rm -q -f ./*.zip
+            git commit -m "Hapus zip sisa setelah pemulihan"
+          fi
           git push origin "HEAD:$GITHUB_REF_NAME"
-
-      # 1. Bundle bot WhatsApp jadi satu file, lalu taruh di dalam APK
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - run: npm install
-      - run: npm run build
-      - name: Masukkan bot ke dalam APK
-        run: cp dist/bot.js app/src/main/assets/bot.js
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bot
-          path: dist/bot.js
-
-      # 2. Node.js untuk Android (nodejs-mobile)
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 8.7
-      - name: Siapkan Node.js untuk Android (nodejs-mobile)
-        run: |
-          set -e
-          SDKM=$(command -v sdkmanager || ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -1)
-          yes | "$SDKM" --licenses > /dev/null || true
-          "$SDKM" "ndk;26.1.10909125" "cmake;3.22.1"
-          curl -fL -o node.zip https://github.com/nodejs-mobile/nodejs-mobile/releases/download/v18.20.4/nodejs-mobile-v18.20.4-android.zip
-          unzip -q node.zip -d tmpnode
-          SO=$(find tmpnode -path '*arm64-v8a/libnode.so' | head -1)
-          BIN=$(dirname "$(dirname "$SO")")
-          INC=$(dirname "$(find tmpnode -name node.h | head -1)")
-          mkdir -p app/libnode/bin app/libnode/include
-          cp -r "$BIN"/. app/libnode/bin/
-          cp -r "$INC"/. app/libnode/include/
-          ls app/libnode/bin app/libnode/include | head
-
-      # 3. Kunci tanda tangan HARUS sama di setiap build, kalau tidak APK baru gagal dipasang
-      #    sebagai update. Pilihan: secret WABOTROMA_KEYSTORE_BASE64 (+ _PASSWORD, _KEY_ALIAS, _KEY_PASSWORD),
-      #    atau keystore tetap di repo (keystore/wabotroma.jks) yang dibuat otomatis SEKALI.
-      - name: Siapkan keystore penandatangan
-        id: ks
-        env:
-          KS_B64: ${{ secrets.WABOTROMA_KEYSTORE_BASE64 }}
-        run: |
-          set -e
-          if [ -n "$KS_B64" ]; then
-            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/wabotroma.jks"
-            echo "path=$RUNNER_TEMP/wabotroma.jks" >> "$GITHUB_OUTPUT"
-            echo "source=secret" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ ! -f keystore/wabotroma.jks ]; then
-            mkdir -p keystore
-            keytool -genkeypair -keystore keystore/wabotroma.jks -storetype PKCS12 \
-              -storepass wabotroma-repo-key -keypass wabotroma-repo-key \
-              -alias wabotroma -keyalg RSA -keysize 2048 -validity 36500 \
-              -dname "CN=Bot Roma, O=byhasstudio"
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add keystore/wabotroma.jks
-            git commit -m "Tambah keystore tetap untuk menandatangani APK"
-            git pull --rebase origin "$GITHUB_REF_NAME"
-            git push origin "HEAD:$GITHUB_REF_NAME"
-          fi
-          echo "path=$GITHUB_WORKSPACE/keystore/wabotroma.jks" >> "$GITHUB_OUTPUT"
-          echo "source=repo" >> "$GITHUB_OUTPUT"
-
-      # 4. Build APK
-      - name: Build APK
-        env:
-          WABOTROMA_KEYSTORE: ${{ steps.ks.outputs.path }}
-          WABOTROMA_KEYSTORE_PASSWORD: ${{ steps.ks.outputs.source == 'secret' && secrets.WABOTROMA_KEYSTORE_PASSWORD || 'wabotroma-repo-key' }}
-          WABOTROMA_KEY_ALIAS: ${{ steps.ks.outputs.source == 'secret' && secrets.WABOTROMA_KEY_ALIAS || 'wabotroma' }}
-          WABOTROMA_KEY_PASSWORD: ${{ steps.ks.outputs.source == 'secret' && secrets.WABOTROMA_KEY_PASSWORD || 'wabotroma-repo-key' }}
-        run: gradle assembleDebug -PbuildNumber=${{ github.run_number }} --no-daemon
-      - uses: actions/upload-artifact@v4
-        with:
-          name: BotRoma-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
-
-      # 5. GitHub Release baru tiap build sukses. Inilah yang dibaca aplikasi (UpdateChecker)
-      #    setiap dibuka untuk tahu ada versi baru.
-      - name: Tentukan tag rilis
-        id: tag
-        run: echo "tag=build-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-      - name: Buat GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.tag.outputs.tag }}
-          name: Bot Roma ${{ steps.tag.outputs.tag }}
-          files: app/build/outputs/apk/debug/app-debug.apk
-          make_latest: true
+          echo "Selesai. Repo sudah kembali ke kondisi sebelum ekstrak otomatis."
