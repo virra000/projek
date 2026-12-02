@@ -1,0 +1,59 @@
+# Build APK Bot Roma di GitLab CI (padanan dari .github/workflows/build.yml)
+image: mingc/android-build-box:latest
+
+stages:
+  - build
+
+build-apk:
+  stage: build
+  timeout: 60 minutes
+  variables:
+    GRADLE_VERSION: "8.7"
+    GRADLE_USER_HOME: "$CI_PROJECT_DIR/.gradle-home"
+  cache:
+    key: gradle-cache
+    paths:
+      - .gradle-home/caches
+      - node_modules
+  script:
+    - java -version
+    - node -v
+
+    # 1. Bundel bot WhatsApp jadi satu file, taruh di dalam APK
+    - npm install
+    - npm run build
+    - cp dist/bot.js app/src/main/assets/bot.js
+
+    # 2. Node.js untuk Android (nodejs-mobile)
+    - yes | sdkmanager --licenses > /dev/null || true
+    - sdkmanager "ndk;26.1.10909125" "cmake;3.22.1"
+    - curl -fL -o node.zip https://github.com/nodejs-mobile/nodejs-mobile/releases/download/v18.20.4/nodejs-mobile-v18.20.4-android.zip
+    - unzip -q node.zip -d tmpnode
+    - SO=$(find tmpnode -path '*arm64-v8a/libnode.so' | head -1)
+    - BIN=$(dirname "$(dirname "$SO")")
+    - INC=$(dirname "$(find tmpnode -name node.h | head -1)")
+    - mkdir -p app/libnode/bin app/libnode/include
+    - cp -r "$BIN"/. app/libnode/bin/
+    - cp -r "$INC"/. app/libnode/include/
+
+    # 3. Gradle
+    - curl -fL -o gradle.zip "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+    - unzip -q gradle.zip -d /opt
+    - export PATH="/opt/gradle-${GRADLE_VERSION}/bin:$PATH"
+
+    # 4. Tanda tangan: pakai keystore tetap di repo (keystore/wabotroma.jks), sama seperti di GitHub
+    - export WABOTROMA_KEYSTORE="$CI_PROJECT_DIR/keystore/wabotroma.jks"
+    - export WABOTROMA_KEYSTORE_PASSWORD="wabotroma-repo-key"
+    - export WABOTROMA_KEY_ALIAS="wabotroma"
+    - export WABOTROMA_KEY_PASSWORD="wabotroma-repo-key"
+
+    # 5. Build APK
+    - gradle assembleDebug -PbuildNumber=$CI_PIPELINE_IID --no-daemon
+
+  artifacts:
+    name: "BotRoma-debug-$CI_PIPELINE_IID"
+    paths:
+      - app/build/outputs/apk/debug/app-debug.apk
+    expire_in: 30 days
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
